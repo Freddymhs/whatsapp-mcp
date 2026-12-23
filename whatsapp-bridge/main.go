@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
@@ -24,6 +25,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -98,10 +100,17 @@ func (store *MessageStore) Close() error {
 	return store.db.Close()
 }
 
-// Store a chat in the database
+// Store a chat in the database. Its last message time never goes back: the history brings older messages than the stored
+// ones. Compared with julianday because times are stored as local text, whose offset changes twice a year
 func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time) error {
 	_, err := store.db.Exec(
-		"INSERT OR REPLACE INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)",
+		`INSERT INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)
+		ON CONFLICT (jid) DO UPDATE SET
+			name = excluded.name,
+			last_message_time = CASE
+				WHEN julianday(last_message_time) > julianday(excluded.last_message_time) THEN last_message_time
+				ELSE excluded.last_message_time
+			END`,
 		jid, name, lastMessageTime,
 	)
 	return err
@@ -115,10 +124,24 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 		return nil
 	}
 
+	// WhatsApp can send the same message again with less in it: an empty value never replaces a stored one.
+	// The first file name stays, because files downloaded before are looked up by it
 	_, err := store.db.Exec(
-		`INSERT OR REPLACE INTO messages 
+		`INSERT INTO messages
 		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length) 
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (id, chat_jid) DO UPDATE SET
+			sender = excluded.sender,
+			content = COALESCE(NULLIF(excluded.content, ''), content),
+			timestamp = excluded.timestamp,
+			is_from_me = excluded.is_from_me,
+			media_type = COALESCE(NULLIF(excluded.media_type, ''), media_type),
+			filename = COALESCE(NULLIF(filename, ''), excluded.filename),
+			url = COALESCE(NULLIF(excluded.url, ''), url),
+			media_key = COALESCE(NULLIF(excluded.media_key, x''), media_key),
+			file_sha256 = COALESCE(NULLIF(excluded.file_sha256, x''), file_sha256),
+			file_enc_sha256 = COALESCE(NULLIF(excluded.file_enc_sha256, x''), file_enc_sha256),
+			file_length = COALESCE(NULLIF(excluded.file_length, 0), file_length)`,
 		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
 	)
 	return err
@@ -172,7 +195,7 @@ func (store *MessageStore) GetChats() (map[string]time.Time, error) {
 	return chats, nil
 }
 
-// Extract text content from a message
+// Extract text content from a message: its own text, or the caption of its photo, video or document
 func extractTextContent(msg *waProto.Message) string {
 	if msg == nil {
 		return ""
@@ -185,8 +208,20 @@ func extractTextContent(msg *waProto.Message) string {
 		return extendedText.GetText()
 	}
 
-	// For now, we're ignoring non-text messages
-	return ""
+	if img := msg.GetImageMessage(); img != nil {
+		return img.GetCaption()
+	} else if vid := msg.GetVideoMessage(); vid != nil {
+		return vid.GetCaption()
+	}
+
+	// Empty when it is not a document either
+	return msg.GetDocumentMessage().GetCaption()
+}
+
+// History messages arrive wrapped, unlike new ones: a document with a caption comes inside another message,
+// and so does everything sent in a chat with disappearing messages
+func unwrapHistoryMessage(msg *waProto.Message) *waProto.Message {
+	return (&events.Message{RawMessage: msg}).UnwrapRaw().Message
 }
 
 // SendMessageResponse represents the response for the send message API
@@ -553,17 +588,20 @@ func (d *MediaDownloader) GetMediaType() whatsmeow.MediaType {
 	return d.MediaType
 }
 
+// mediaSource is the part of the WhatsApp client that downloading needs
+type mediaSource interface {
+	Download(ctx context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error)
+}
+
 // Function to download media from a message
-func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string) (bool, string, string, string, error) {
+func downloadMedia(client mediaSource, messageStore *MessageStore, messageID, chatJID string) (bool, string, string, string, error) {
 	// Query the database for the message
 	var mediaType, filename, url string
 	var mediaKey, fileSHA256, fileEncSHA256 []byte
 	var fileLength uint64
 	var err error
 
-	// First, check if we already have this file
 	chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(chatJID, ":", "_"))
-	localPath := ""
 
 	// Get media info from the database
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, err = messageStore.GetMediaInfo(messageID, chatJID)
@@ -590,19 +628,18 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return false, "", "", "", fmt.Errorf("failed to create chat directory: %v", err)
 	}
 
-	// Generate a local path for the file
-	localPath = fmt.Sprintf("%s/%s", chatDir, filename)
-
 	// Get absolute path
-	absPath, err := filepath.Abs(localPath)
+	absDir, err := filepath.Abs(chatDir)
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to get absolute path: %v", err)
 	}
+	localPath := filepath.Join(absDir, localFileName(messageID, filename))
 
-	// Check if file already exists
-	if _, err := os.Stat(localPath); err == nil {
-		// File exists, return it
-		return true, mediaType, filename, absPath, nil
+	// Check if we already have this file: files downloaded before were saved without the message ID
+	for _, path := range []string{localPath, filepath.Join(absDir, filepath.Base(filename))} {
+		if hasContent(path, fileSHA256) {
+			return true, mediaType, filename, path, nil
+		}
 	}
 
 	// If we don't have all the media info we need, we can't download
@@ -651,8 +688,32 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return false, "", "", "", fmt.Errorf("failed to save media file: %v", err)
 	}
 
-	fmt.Printf("Successfully downloaded %s media to %s (%d bytes)\n", mediaType, absPath, len(mediaData))
-	return true, mediaType, filename, absPath, nil
+	fmt.Printf("Successfully downloaded %s media to %s (%d bytes)\n", mediaType, localPath, len(mediaData))
+	return true, mediaType, filename, localPath, nil
+}
+
+// Leaves room for the message ID within the 255 bytes a file name can have
+const maxSentNameBytes = 200
+
+// localFileName names a file after its message. The name in the message is not enough: photos received in the same
+// second share it, and the sender chooses the one of a document, so it could also lead to another folder
+func localFileName(messageID, filename string) string {
+	name := filepath.Base(filename)
+	if excess := len(name) - maxSentNameBytes; excess > 0 {
+		// Cut from the start, because the extension is at the end
+		name = strings.ToValidUTF8(name[excess:], "")
+	}
+	return filepath.Base(messageID) + "_" + name
+}
+
+// hasContent tells whether the file at path is the one with this SHA-256, and not another with the same name
+func hasContent(path string, fileSHA256 []byte) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	hash := sha256.Sum256(data)
+	return bytes.Equal(hash[:], fileSHA256)
 }
 
 // Extract direct path from a WhatsApp media URL
@@ -961,6 +1022,15 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 	return name
 }
 
+// Newest timestamp in a history chat, 0 if no message has one. Any message can come empty or without it, also the first
+func latestMessageTimestamp(messages []*waHistorySync.HistorySyncMsg) uint64 {
+	latest := uint64(0)
+	for _, msg := range messages {
+		latest = max(latest, msg.GetMessage().GetMessageTimestamp())
+	}
+	return latest
+}
+
 // Handle history sync events
 func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, historySync *events.HistorySync, logger waLog.Logger) {
 	fmt.Printf("Received history sync event with %d conversations\n", len(historySync.Data.Conversations))
@@ -988,20 +1058,12 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 		messages := conversation.Messages
 		if len(messages) > 0 {
 			// Update chat with latest message timestamp
-			latestMsg := messages[0]
-			if latestMsg == nil || latestMsg.Message == nil {
+			latest := latestMessageTimestamp(messages)
+			if latest == 0 {
 				continue
 			}
 
-			// Get timestamp from message info
-			timestamp := time.Time{}
-			if ts := latestMsg.Message.GetMessageTimestamp(); ts != 0 {
-				timestamp = time.Unix(int64(ts), 0)
-			} else {
-				continue
-			}
-
-			messageStore.StoreChat(chatJID, name, timestamp)
+			messageStore.StoreChat(chatJID, name, time.Unix(int64(latest), 0))
 
 			// Store messages
 			for _, msg := range messages {
@@ -1009,24 +1071,13 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					continue
 				}
 
+				message := unwrapHistoryMessage(msg.Message.Message)
+
 				// Extract text content
-				var content string
-				if msg.Message.Message != nil {
-					if conv := msg.Message.Message.GetConversation(); conv != "" {
-						content = conv
-					} else if ext := msg.Message.Message.GetExtendedTextMessage(); ext != nil {
-						content = ext.GetText()
-					}
-				}
+				content := extractTextContent(message)
 
 				// Extract media info
-				var mediaType, filename, url string
-				var mediaKey, fileSHA256, fileEncSHA256 []byte
-				var fileLength uint64
-
-				if msg.Message.Message != nil {
-					mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength = extractMediaInfo(msg.Message.Message)
-				}
+				mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(message)
 
 				// Log the message content for debugging
 				logger.Infof("Message content: %v, Media Type: %v", content, mediaType)
